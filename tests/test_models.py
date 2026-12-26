@@ -36,6 +36,7 @@ def build_valid_request():
         update_id="update-001",
         operation=UpdateOperation.SUPERSEDE,
         target_memory_id="memory-001",
+        new_memory_id="memory-002",
         proposed_memory=MemoryPayload(
             subject="Customer",
             predicate="billing_preference",

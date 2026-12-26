@@ -14,7 +14,7 @@ class StrictModel(BaseModel):
     model_config = ConfigDict(
         extra="forbid",
         str_strip_whitespace=True,
-        validate_assignment=True,
+        frozen=True,
     )
 
 
@@ -75,8 +75,10 @@ class MemoryPayload(StrictModel):
 class MemoryRecord(MemoryPayload):
     memory_id: str = Field(min_length=1)
     status: MemoryStatus = MemoryStatus.ACTIVE
-    evidence_ids: list[str] = Field(default_factory=list)
+    evidence_ids: tuple[str, ...] = ()
     created_at: datetime = Field(default_factory=utc_now)
+    supersedes_memory_id: Optional[str] = None
+    updated_at: datetime = Field(default_factory=utc_now)
 
 
 class EvidenceRecord(StrictModel):
@@ -94,33 +96,65 @@ class MemoryUpdate(StrictModel):
     proposed_memory: Optional[MemoryPayload] = None
     evidence_ids: list[str] = Field(min_length=1)
     rationale: Optional[str] = None
+    new_memory_id: Optional[str] = None
 
     @model_validator(mode="after")
     def validate_operation(self):
         if self.operation == UpdateOperation.CREATE:
             if self.target_memory_id is not None:
-                raise ValueError("CREATE cannot have a target memory")
-            if self.proposed_memory is None:
-                raise ValueError("CREATE requires proposed_memory")
-
-        elif self.operation in {
-            UpdateOperation.REPLACE,
-            UpdateOperation.SUPERSEDE,
-        }:
-            if not self.target_memory_id:
                 raise ValueError(
-                    f"{self.operation.value} requires target_memory_id"
+                    "CREATE cannot have a target memory"
                 )
             if self.proposed_memory is None:
                 raise ValueError(
-                    f"{self.operation.value} requires proposed_memory"
+                    "CREATE requires proposed_memory"
+                )
+            if not self.new_memory_id:
+                raise ValueError(
+                    "CREATE requires new_memory_id"
+                )
+
+        elif self.operation == UpdateOperation.REPLACE:
+            if not self.target_memory_id:
+                raise ValueError(
+                    "REPLACE requires target_memory_id"
+                )
+            if self.proposed_memory is None:
+                raise ValueError(
+                    "REPLACE requires proposed_memory"
+                )
+            if self.new_memory_id is not None:
+                raise ValueError(
+                    "REPLACE retains the existing memory ID"
+                )
+
+        elif self.operation == UpdateOperation.SUPERSEDE:
+            if not self.target_memory_id:
+                raise ValueError(
+                    "SUPERSEDE requires target_memory_id"
+                )
+            if self.proposed_memory is None:
+                raise ValueError(
+                    "SUPERSEDE requires proposed_memory"
+                )
+            if not self.new_memory_id:
+                raise ValueError(
+                    "SUPERSEDE requires new_memory_id"
                 )
 
         elif self.operation == UpdateOperation.ARCHIVE:
             if not self.target_memory_id:
-                raise ValueError("ARCHIVE requires target_memory_id")
+                raise ValueError(
+                    "ARCHIVE requires target_memory_id"
+                )
             if self.proposed_memory is not None:
-                raise ValueError("ARCHIVE cannot have proposed_memory")
+                raise ValueError(
+                    "ARCHIVE cannot have proposed_memory"
+                )
+            if self.new_memory_id is not None:
+                raise ValueError(
+                    "ARCHIVE cannot have new_memory_id"
+                )
 
         return self
 
@@ -129,7 +163,7 @@ class ContextManifest(StrictModel):
     snapshot_id: str = Field(min_length=1)
     memory_version: str = Field(min_length=1)
     scope_description: str = Field(min_length=1)
-    included_memory_ids: list[str]
+    included_memory_ids: tuple[str, ...]
     completeness: ContextCompleteness
     omitted_memory_count: int = Field(default=0, ge=0)
 
@@ -141,9 +175,9 @@ class VerificationRequest(StrictModel):
     expected_memory_version: str = Field(min_length=1)
 
     context_manifest: ContextManifest
-    current_memories: list[MemoryRecord]
-    evidence: list[EvidenceRecord]
-    updates: list[MemoryUpdate] = Field(min_length=1)
+    current_memories: tuple[MemoryRecord, ...]
+    evidence: tuple[EvidenceRecord, ...]
+    updates: tuple[MemoryUpdate, ...] = Field(min_length=1)
 
     @model_validator(mode="after")
     def validate_request_references(self):
@@ -189,7 +223,7 @@ class CheckResult(StrictModel):
 class VerificationResult(StrictModel):
     request_id: str
     decision: AdmissionDecision
-    checks: list[CheckResult]
-    reasons: list[str]
+    checks: tuple[CheckResult, ...]
+    reasons: tuple[str, ...]
     checked_at: datetime = Field(default_factory=utc_now)
     verified_memory_version: str
