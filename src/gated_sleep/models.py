@@ -177,14 +177,6 @@ class VerificationRequest(StrictModel):
                     f"Missing evidence references: {sorted(missing_evidence)}"
                 )
 
-        for memory in self.current_memories:
-            missing_evidence = set(memory.evidence_ids) - evidence_ids
-            if missing_evidence:
-                raise ValueError(
-                    f"Missing evidence for memory {memory.memory_id}: "
-                    f"{sorted(missing_evidence)}"
-                )
-
         return self
 
 
