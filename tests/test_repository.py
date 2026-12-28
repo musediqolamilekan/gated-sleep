@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import os
 import threading
+import traceback
 import uuid
 from pathlib import Path
 
@@ -26,8 +27,9 @@ from gated_sleep.db.identifiers import (
     resolve_agent_id,
     resolve_optional_scoped_id,
     resolve_scoped_id,
+    resolve_update_id,
 )
-from gated_sleep.db.repository import MemoryRepository
+from gated_sleep.db.repository import MemoryRepository, _normalize_update
 from gated_sleep.models import (
     AdmissionDecision,
     ContextCompleteness,
@@ -111,6 +113,75 @@ def test_resolve_identifier_rejects_blank_and_non_string():
         resolve_agent_id(123)  # type: ignore[arg-type]
 
 
+def test_resolve_update_id_distinct_deterministic_and_isolated():
+    agent_a = resolve_agent_id("agent-a")
+    agent_b = resolve_agent_id("agent-b")
+    req_1 = resolve_scoped_id(agent_a, "request", "req-001")
+    req_2 = resolve_scoped_id(agent_a, "request", "req-002")
+    req_b1 = resolve_scoped_id(agent_b, "request", "req-001")
+
+    # Different update IDs for the same agent/request produce different UUIDs.
+    upd_1 = resolve_update_id(agent_a, req_1, "upd-001")
+    upd_2 = resolve_update_id(agent_a, req_1, "upd-002")
+    assert upd_1 != upd_2
+
+    # Same update ID is deterministic across repeated calls.
+    assert upd_1 == resolve_update_id(agent_a, req_1, "upd-001")
+    assert upd_1 == resolve_update_id(agent_a, req_1, "  upd-001  ")
+
+    # Same local update label in a DIFFERENT request does not collide.
+    upd_req2 = resolve_update_id(agent_a, req_2, "upd-001")
+    assert upd_1 != upd_req2
+
+    # Different agents remain isolated.
+    upd_b1 = resolve_update_id(agent_b, req_b1, "upd-001")
+    assert upd_1 != upd_b1
+
+    # Explicit UUIDs pass through unchanged.
+    raw_uuid = uuid.uuid4()
+    assert resolve_update_id(agent_a, req_1, raw_uuid) == raw_uuid
+    assert resolve_update_id(agent_a, req_1, str(raw_uuid)) == raw_uuid
+
+    # Blank or non-string update IDs raise explicit errors.
+    with pytest.raises(ValueError, match="update_id must not be empty"):
+        resolve_update_id(agent_a, req_1, "   ")
+    with pytest.raises(TypeError, match="update_id must be a string"):
+        resolve_update_id(agent_a, req_1, 42)  # type: ignore[arg-type]
+
+
+def test_normalize_update_produces_distinct_uuids_for_batch_operations():
+    agent_uuid = resolve_agent_id("agent-001")
+    req_uuid = resolve_scoped_id(agent_uuid, "request", "req-batch")
+    op_1 = MemoryUpdate(
+        update_id="upd-001",
+        operation=UpdateOperation.CREATE,
+        new_memory_id="memory-002",
+        proposed_memory=MemoryPayload(
+            subject="Customer",
+            predicate="city",
+            value="Berlin",
+            scope="Profile",
+        ),
+        evidence_ids=["ev-1"],
+    )
+    op_2 = MemoryUpdate(
+        update_id="upd-002",
+        operation=UpdateOperation.ARCHIVE,
+        target_memory_id="memory-001",
+        evidence_ids=["ev-1"],
+    )
+
+    _, uuid_1, _, _ = _normalize_update(agent_uuid, op_1, request_uuid=req_uuid)
+    _, uuid_2, _, _ = _normalize_update(agent_uuid, op_2, request_uuid=req_uuid)
+    assert uuid_1 != uuid_2
+    assert uuid_1 == _normalize_update(agent_uuid, op_1, request_uuid=req_uuid)[1]
+
+    # Reusing "upd-001" under a different request produces a distinct UUID.
+    other_req_uuid = resolve_scoped_id(agent_uuid, "request", "req-other")
+    _, uuid_other_req, _, _ = _normalize_update(agent_uuid, op_1, request_uuid=other_req_uuid)
+    assert uuid_1 != uuid_other_req
+
+
 # ---------------------------------------------------------------------------
 # PostgreSQL integration tests (require isolated TEST_DATABASE_URL)
 # ---------------------------------------------------------------------------
@@ -141,9 +212,15 @@ def repo_engine(test_db_url: str):
         engine.dispose()
 
 
-@pytest.fixture()
-def repo(repo_engine) -> MemoryRepository:
-    with repo_engine.begin() as conn:
+_TRUNCATE_ADVISORY_LOCK_ID = 7429103847291042
+
+
+def _truncate_tables(engine) -> None:
+    with engine.begin() as conn:
+        conn.execute(
+            text("SELECT pg_advisory_xact_lock(:lock_id)"),
+            {"lock_id": _TRUNCATE_ADVISORY_LOCK_ID},
+        )
         conn.execute(
             text(
                 "TRUNCATE TABLE "
@@ -153,6 +230,11 @@ def repo(repo_engine) -> MemoryRepository:
                 "RESTART IDENTITY CASCADE"
             )
         )
+
+
+@pytest.fixture()
+def repo(repo_engine) -> MemoryRepository:
+    _truncate_tables(repo_engine)
     return MemoryRepository(create_session_factory(repo_engine))
 
 
@@ -438,7 +520,7 @@ def test_stale_version_rejection(repo: MemoryRepository):
 def test_concurrent_update_protection(repo: MemoryRepository):
     _seed_agent_with_v1(repo, "agent-001", "memory-001")
     barrier = threading.Barrier(2)
-    outcomes: list[tuple[str, object]] = []
+    outcomes: list[tuple[str, object, str | None]] = []
     outcomes_lock = threading.Lock()
 
     def worker(idx: int) -> None:
@@ -459,8 +541,8 @@ def test_concurrent_update_protection(repo: MemoryRepository):
             ),
             evidence_ids=[f"ev-race-{idx}"],
         )
-        barrier.wait()
         try:
+            barrier.wait(timeout=30)
             result = repo.apply_batch_updates(
                 "agent-001",
                 request_id=f"req-race-{idx}",
@@ -471,24 +553,44 @@ def test_concurrent_update_protection(repo: MemoryRepository):
                 updates=[upd],
             )
             with outcomes_lock:
-                outcomes.append(("ok", result))
+                outcomes.append(("ok", result, None))
         except Exception as exc:
+            barrier.abort()
             with outcomes_lock:
-                outcomes.append(("err", exc))
+                outcomes.append(("err", exc, traceback.format_exc()))
 
-    t1 = threading.Thread(target=worker, args=(1,))
-    t2 = threading.Thread(target=worker, args=(2,))
+    t1 = threading.Thread(target=worker, args=(1,), name="repo-race-1")
+    t2 = threading.Thread(target=worker, args=(2,), name="repo-race-2")
     t1.start()
     t2.start()
-    t1.join(timeout=15)
-    t2.join(timeout=15)
+    try:
+        t1.join(timeout=60)
+        t2.join(timeout=60)
+    finally:
+        # Ensure neither thread is left holding DB locks into the next test's TRUNCATE.
+        for thread in (t1, t2):
+            if thread.is_alive():
+                thread.join(timeout=30)
 
-    successes = [val for kind, val in outcomes if kind == "ok"]
-    errors = [val for kind, val in outcomes if kind == "err"]
+    alive = [t.name for t in (t1, t2) if t.is_alive()]
+    assert not alive, f"Concurrent worker thread(s) did not finish before timeout: {alive}"
 
-    assert len(successes) == 1
-    assert len(errors) == 1
-    assert isinstance(errors[0], StaleVersionError)
+    successes = [val for kind, val, _ in outcomes if kind == "ok"]
+    errors = [(val, tb) for kind, val, tb in outcomes if kind == "err"]
+    error_report = "\n".join(
+        f"{type(exc).__name__}: {exc}\n{tb}" for exc, tb in errors
+    )
+
+    assert len(successes) == 1, (
+        f"Expected exactly 1 commit, got {len(successes)} successes and "
+        f"{len(errors)} errors.\n{error_report}"
+    )
+    assert len(errors) == 1, (
+        f"Expected exactly 1 rejection, got {len(errors)} errors.\n{error_report}"
+    )
+    assert isinstance(errors[0][0], StaleVersionError), (
+        f"Expected StaleVersionError, got {type(errors[0][0]).__name__}:\n{error_report}"
+    )
     assert repo.get_agent("agent-001").current_memory_version == successes[0].resulting_memory_version
 
 

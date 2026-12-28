@@ -81,3 +81,28 @@ def resolve_optional_scoped_id(
     if identifier is None:
         return None
     return resolve_scoped_id(agent_uuid, kind, identifier)
+
+
+def resolve_update_id(
+    agent_uuid: uuid.UUID,
+    request_uuid: uuid.UUID,
+    update_id: str | uuid.UUID,
+) -> uuid.UUID:
+    """Resolve a request-scoped update operation ID to a PostgreSQL UUID.
+
+    Valid UUID inputs pass through unchanged. Non-UUID strings are hashed with
+    UUIDv5 using ``(agent_uuid, request_uuid, update_id)`` so distinct requests
+    for the same agent can reuse request-local labels (e.g. ``"upd-001"``)
+    without colliding on ``pk_update_operations``, while retries for the same
+    request remain deterministic and agents remain isolated.
+    """
+    if isinstance(update_id, uuid.UUID):
+        return update_id
+    cleaned = _clean_identifier(update_id, field_name="update_id")
+    parsed = _parse_uuid_or_none(cleaned)
+    if parsed is not None:
+        return parsed
+    return uuid.uuid5(
+        GATED_SLEEP_NAMESPACE,
+        f"agent:{agent_uuid}:request:{request_uuid}:update:{cleaned}",
+    )

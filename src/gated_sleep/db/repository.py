@@ -19,7 +19,8 @@ Design notes:
 from __future__ import annotations
 
 import uuid
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
@@ -42,6 +43,7 @@ from gated_sleep.db.identifiers import (
     resolve_agent_id,
     resolve_optional_scoped_id,
     resolve_scoped_id,
+    resolve_update_id,
 )
 from gated_sleep.db.models import (
     AgentRow,
@@ -211,8 +213,10 @@ def _to_audit_event(row: AuditEventRow) -> PersistedAuditEvent:
 def _normalize_update(
     agent_uuid: uuid.UUID,
     update_item: MemoryUpdate,
+    *,
+    request_uuid: uuid.UUID,
 ) -> tuple[MemoryUpdate, uuid.UUID, uuid.UUID | None, uuid.UUID | None]:
-    update_uuid = resolve_scoped_id(agent_uuid, "update", update_item.update_id)
+    update_uuid = resolve_update_id(agent_uuid, request_uuid, update_item.update_id)
     target_uuid = resolve_optional_scoped_id(
         agent_uuid,
         "memory",
@@ -303,11 +307,379 @@ def _build_revision_row(
     )
 
 
+def _persist_evidence_in_session(
+    session: Session,
+    agent_uuid: uuid.UUID,
+    evidence: Sequence[EvidenceRecord],
+    now: datetime,
+) -> list[str]:
+    supplied_evidence_uuids: list[str] = []
+    for ev_item in evidence:
+        ev_uuid = resolve_scoped_id(agent_uuid, "evidence", ev_item.evidence_id)
+        supplied_evidence_uuids.append(str(ev_uuid))
+        existing_ev = session.get(EvidenceRow, ev_uuid)
+        if existing_ev is not None:
+            if existing_ev.agent_id != agent_uuid:
+                raise PersistenceConflictError(
+                    f"Evidence ID {ev_uuid} belongs to another agent."
+                )
+            continue
+        session.add(
+            EvidenceRow(
+                evidence_id=ev_uuid,
+                agent_id=agent_uuid,
+                evidence_type=ev_item.evidence_type.value,
+                content=ev_item.content,
+                source_reference=ev_item.source_reference,
+                observed_at=ev_item.observed_at,
+                created_at=now,
+            )
+        )
+    if evidence:
+        session.flush()
+    return supplied_evidence_uuids
+
+
+def _persist_request_and_operations_in_session(
+    session: Session,
+    *,
+    request_uuid: uuid.UUID,
+    agent_uuid: uuid.UUID,
+    idempotency_key: str,
+    expected_memory_version: str,
+    resulting_memory_version: str | None,
+    decision: AdmissionDecision,
+    status: str,
+    normalized_pairs: list[tuple[MemoryUpdate, uuid.UUID, uuid.UUID | None, uuid.UUID | None]],
+    now: datetime,
+) -> UpdateRequestRow:
+    request_row = UpdateRequestRow(
+        request_id=request_uuid,
+        agent_id=agent_uuid,
+        idempotency_key=idempotency_key,
+        expected_memory_version=expected_memory_version,
+        resulting_memory_version=resulting_memory_version,
+        decision=decision.value,
+        status=status,
+        created_at=now,
+        completed_at=now,
+    )
+    session.add(request_row)
+    session.flush()
+
+    operation_rows = [
+        UpdateOperationRow(
+            update_id=update_uuid,
+            request_id=request_uuid,
+            operation=norm_upd.operation.value,
+            target_memory_id=target_uuid,
+            new_memory_id=new_uuid,
+            rationale=norm_upd.rationale,
+            created_at=now,
+        )
+        for norm_upd, update_uuid, target_uuid, new_uuid in normalized_pairs
+    ]
+    session.add_all(operation_rows)
+    return request_row
+
+
+def _serialize_operations_for_audit(
+    normalized_pairs: list[tuple[MemoryUpdate, uuid.UUID, uuid.UUID | None, uuid.UUID | None]],
+) -> list[dict[str, Any]]:
+    return [
+        {
+            "update_id": str(update_uuid),
+            "operation": norm_upd.operation.value,
+            "target_memory_id": str(target_uuid) if target_uuid is not None else None,
+            "new_memory_id": str(new_uuid) if new_uuid is not None else None,
+            "evidence_ids": list(norm_upd.evidence_ids),
+        }
+        for norm_upd, update_uuid, target_uuid, new_uuid in normalized_pairs
+    ]
+
+
 class MemoryRepository:
     """Synchronous PostgreSQL repository managing agents, snapshots, and updates."""
 
     def __init__(self, session_factory: sessionmaker[Session]) -> None:
         self._session_factory = session_factory
+
+    @contextmanager
+    def transaction(self) -> Iterator[Session]:
+        """Open a single atomic database transaction managed by this repository."""
+        with session_scope(self._session_factory) as session:
+            yield session
+
+    def _lock_agent_in_session(
+        self,
+        session: Session,
+        agent_uuid: uuid.UUID,
+    ) -> AgentRow:
+        agent = session.scalar(
+            select(AgentRow)
+            .where(AgentRow.agent_id == agent_uuid)
+            .with_for_update()
+        )
+        if agent is None:
+            raise AgentNotFoundError(f"Agent not found: {agent_uuid}.")
+        return agent
+
+    def _find_request_in_session(
+        self,
+        session: Session,
+        agent_uuid: uuid.UUID,
+        idempotency_key: str,
+    ) -> UpdateRequestRow | None:
+        return session.scalar(
+            select(UpdateRequestRow).where(
+                UpdateRequestRow.agent_id == agent_uuid,
+                UpdateRequestRow.idempotency_key == idempotency_key,
+            )
+        )
+
+    def _latest_audit_event_in_session(
+        self,
+        session: Session,
+        agent_uuid: uuid.UUID,
+        request_uuid: uuid.UUID,
+    ) -> AuditEventRow | None:
+        return session.scalar(
+            select(AuditEventRow)
+            .where(
+                AuditEventRow.agent_id == agent_uuid,
+                AuditEventRow.request_id == request_uuid,
+            )
+            .order_by(
+                AuditEventRow.created_at.desc(),
+                AuditEventRow.event_id.desc(),
+            )
+            .limit(1)
+        )
+
+    def _commit_update_in_session(
+        self,
+        session: Session,
+        *,
+        agent_uuid: uuid.UUID,
+        request_uuid: uuid.UUID,
+        idempotency_key: str,
+        expected_memory_version: str,
+        new_version: str,
+        current_rev_rows: dict[uuid.UUID, MemoryRevisionRow],
+        current_snapshot: MemorySnapshot,
+        normalized_pairs: list[tuple[MemoryUpdate, uuid.UUID, uuid.UUID | None, uuid.UUID | None]],
+        evidence: Sequence[EvidenceRecord],
+        now: datetime,
+        extra_audit_details: dict[str, Any] | None = None,
+    ) -> PersistedUpdateResult:
+        normalized_updates = tuple(pair[0] for pair in normalized_pairs)
+
+        supplied_evidence_uuids = _persist_evidence_in_session(
+            session,
+            agent_uuid,
+            evidence,
+            now,
+        )
+
+        referenced_ev_uuids = {
+            uuid.UUID(ev_id)
+            for upd in normalized_updates
+            for ev_id in upd.evidence_ids
+        }
+        available_evidence_ids: set[str] = set()
+        if referenced_ev_uuids:
+            persisted_ev_ids = session.scalars(
+                select(EvidenceRow.evidence_id).where(
+                    EvidenceRow.agent_id == agent_uuid,
+                    EvidenceRow.evidence_id.in_(referenced_ev_uuids),
+                )
+            ).all()
+            available_evidence_ids = {str(ev_id) for ev_id in persisted_ev_ids}
+
+        updated_snapshot = apply_updates(
+            snapshot=current_snapshot,
+            updates=normalized_updates,
+            available_evidence_ids=available_evidence_ids,
+            new_version=new_version,
+            expected_version=expected_memory_version,
+        )
+
+        _persist_request_and_operations_in_session(
+            session,
+            request_uuid=request_uuid,
+            agent_uuid=agent_uuid,
+            idempotency_key=idempotency_key,
+            expected_memory_version=expected_memory_version,
+            resulting_memory_version=new_version,
+            decision=AdmissionDecision.COMMIT,
+            status="completed",
+            normalized_pairs=normalized_pairs,
+            now=now,
+        )
+
+        mutated_memory_ids: set[uuid.UUID] = set()
+        for norm_upd, _, target_uuid, new_uuid in normalized_pairs:
+            if target_uuid is not None:
+                mutated_memory_ids.add(target_uuid)
+            if new_uuid is not None and norm_upd.operation in {
+                UpdateOperation.CREATE,
+                UpdateOperation.SUPERSEDE,
+            }:
+                mutated_memory_ids.add(new_uuid)
+
+        new_revision_rows: list[MemoryRevisionRow] = []
+        snapshot_memberships: list[tuple[uuid.UUID, uuid.UUID]] = []
+
+        for record in updated_snapshot.memories:
+            mem_uuid = uuid.UUID(record.memory_id)
+            if mem_uuid in mutated_memory_ids or mem_uuid not in current_rev_rows:
+                rev_row = _build_revision_row(
+                    agent_uuid=agent_uuid,
+                    memory_uuid=mem_uuid,
+                    record=record,
+                )
+                new_revision_rows.append(rev_row)
+                snapshot_memberships.append((mem_uuid, rev_row.revision_id))
+            else:
+                existing_rev = current_rev_rows[mem_uuid]
+                snapshot_memberships.append((mem_uuid, existing_rev.revision_id))
+
+        session.add_all(new_revision_rows)
+        session.flush()
+
+        snapshot_row = MemorySnapshotRow(
+            snapshot_id=uuid.uuid4(),
+            agent_id=agent_uuid,
+            version=new_version,
+            parent_version=expected_memory_version,
+            created_at=now,
+        )
+        session.add(snapshot_row)
+        session.flush()
+
+        session.add_all(
+            [
+                SnapshotMemoryRow(
+                    snapshot_id=snapshot_row.snapshot_id,
+                    memory_id=mem_uuid,
+                    revision_id=rev_id,
+                )
+                for mem_uuid, rev_id in snapshot_memberships
+            ]
+        )
+
+        cas_result = session.execute(
+            update(AgentRow)
+            .where(
+                AgentRow.agent_id == agent_uuid,
+                AgentRow.current_memory_version == expected_memory_version,
+            )
+            .values(
+                current_memory_version=new_version,
+                updated_at=now,
+            )
+        )
+        if cas_result.rowcount != 1:
+            raise StaleVersionError(
+                f"Concurrent update rejected for agent {agent_uuid}: "
+                f"expected {expected_memory_version}."
+            )
+
+        created_revision_ids = tuple(row.revision_id for row in new_revision_rows)
+        details: dict[str, Any] = {
+            "idempotency_key": idempotency_key,
+            "expected_memory_version": expected_memory_version,
+            "resulting_memory_version": new_version,
+            "parent_version": expected_memory_version,
+            "snapshot_id": str(snapshot_row.snapshot_id),
+            "decision": AdmissionDecision.COMMIT.value,
+            "operations": _serialize_operations_for_audit(normalized_pairs),
+            "created_revision_ids": [str(rev_id) for rev_id in created_revision_ids],
+            "supplied_evidence_ids": supplied_evidence_uuids,
+        }
+        if extra_audit_details:
+            details.update(extra_audit_details)
+
+        audit_row = AuditEventRow(
+            event_id=uuid.uuid4(),
+            agent_id=agent_uuid,
+            request_id=request_uuid,
+            event_type="update_request.committed",
+            details=details,
+            created_at=now,
+        )
+        session.add(audit_row)
+        session.flush()
+
+        return PersistedUpdateResult(
+            request_id=request_uuid,
+            agent_id=agent_uuid,
+            idempotency_key=idempotency_key,
+            expected_memory_version=expected_memory_version,
+            resulting_memory_version=new_version,
+            snapshot_id=snapshot_row.snapshot_id,
+            decision=AdmissionDecision.COMMIT,
+            status="completed",
+            created_revision_ids=created_revision_ids,
+            audit_event_id=audit_row.event_id,
+        )
+
+    def _record_non_commit_in_session(
+        self,
+        session: Session,
+        *,
+        agent_uuid: uuid.UUID,
+        request_uuid: uuid.UUID,
+        idempotency_key: str,
+        expected_memory_version: str,
+        current_memory_version: str,
+        decision: AdmissionDecision,
+        normalized_pairs: list[tuple[MemoryUpdate, uuid.UUID, uuid.UUID | None, uuid.UUID | None]],
+        audit_details: dict[str, Any],
+        now: datetime,
+    ) -> AuditEventRow:
+        if decision == AdmissionDecision.COMMIT:
+            raise ValueError("_record_non_commit_in_session cannot record COMMIT.")
+
+        _persist_request_and_operations_in_session(
+            session,
+            request_uuid=request_uuid,
+            agent_uuid=agent_uuid,
+            idempotency_key=idempotency_key,
+            expected_memory_version=expected_memory_version,
+            resulting_memory_version=None,
+            decision=decision,
+            status="completed",
+            normalized_pairs=normalized_pairs,
+            now=now,
+        )
+
+        event_type = (
+            "update_request.rejected"
+            if decision == AdmissionDecision.REJECT
+            else "update_request.quarantined"
+        )
+        details: dict[str, Any] = {
+            "idempotency_key": idempotency_key,
+            "expected_memory_version": expected_memory_version,
+            "current_memory_version": current_memory_version,
+            "resulting_memory_version": None,
+            "decision": decision.value,
+            "operations": _serialize_operations_for_audit(normalized_pairs),
+        }
+        details.update(audit_details)
+
+        audit_row = AuditEventRow(
+            event_id=uuid.uuid4(),
+            agent_id=agent_uuid,
+            request_id=request_uuid,
+            event_type=event_type,
+            details=details,
+            created_at=now,
+        )
+        session.add(audit_row)
+        session.flush()
+        return audit_row
 
     # ------------------------------------------------------------------
     # Agent management
@@ -687,27 +1059,20 @@ class MemoryRepository:
         clean_new = _require_non_blank(new_version, field_name="new_version")
 
         normalized_pairs = [
-            _normalize_update(agent_uuid, item) for item in updates
+            _normalize_update(agent_uuid, item, request_uuid=request_uuid)
+            for item in updates
         ]
-        normalized_updates = tuple(pair[0] for pair in normalized_pairs)
 
         now = _utc_now()
-        with session_scope(self._session_factory) as session:
+        with self.transaction() as session:
             # 1. Serialize concurrent updates for the same agent.
-            agent = session.scalar(
-                select(AgentRow)
-                .where(AgentRow.agent_id == agent_uuid)
-                .with_for_update()
-            )
-            if agent is None:
-                raise AgentNotFoundError(f"Agent not found: {agent_uuid}.")
+            agent = self._lock_agent_in_session(session, agent_uuid)
 
             # 2. Enforce per-agent idempotency before applying any mutations.
-            existing_request = session.scalar(
-                select(UpdateRequestRow).where(
-                    UpdateRequestRow.agent_id == agent_uuid,
-                    UpdateRequestRow.idempotency_key == clean_key,
-                )
+            existing_request = self._find_request_in_session(
+                session,
+                agent_uuid,
+                clean_key,
             )
             if existing_request is not None:
                 raise DuplicateRequestError(
@@ -739,203 +1104,17 @@ class MemoryRepository:
                 memories=current_records,
             )
 
-            # 5. Persist supplied evidence and gather referenced agent evidence IDs.
-            supplied_evidence_uuids: list[str] = []
-            for ev_item in evidence:
-                ev_uuid = resolve_scoped_id(agent_uuid, "evidence", ev_item.evidence_id)
-                supplied_evidence_uuids.append(str(ev_uuid))
-                existing_ev = session.get(EvidenceRow, ev_uuid)
-                if existing_ev is not None:
-                    if existing_ev.agent_id != agent_uuid:
-                        raise PersistenceConflictError(
-                            f"Evidence ID {ev_uuid} belongs to another agent."
-                        )
-                    continue
-                session.add(
-                    EvidenceRow(
-                        evidence_id=ev_uuid,
-                        agent_id=agent_uuid,
-                        evidence_type=ev_item.evidence_type.value,
-                        content=ev_item.content,
-                        source_reference=ev_item.source_reference,
-                        observed_at=ev_item.observed_at,
-                        created_at=now,
-                    )
-                )
-            if evidence:
-                session.flush()
-
-            referenced_ev_uuids = {
-                uuid.UUID(ev_id)
-                for upd in normalized_updates
-                for ev_id in upd.evidence_ids
-            }
-            available_evidence_ids: set[str] = set()
-            if referenced_ev_uuids:
-                persisted_ev_ids = session.scalars(
-                    select(EvidenceRow.evidence_id).where(
-                        EvidenceRow.agent_id == agent_uuid,
-                        EvidenceRow.evidence_id.in_(referenced_ev_uuids),
-                    )
-                ).all()
-                available_evidence_ids = {str(ev_id) for ev_id in persisted_ev_ids}
-
-            # 6. Execute existing in-memory update engine (raises MemoryUpdateError on violation).
-            updated_snapshot = apply_updates(
-                snapshot=current_snapshot,
-                updates=normalized_updates,
-                available_evidence_ids=available_evidence_ids,
+            # 5-11. Delegate atomic commit sequence to shared session helper.
+            return self._commit_update_in_session(
+                session,
+                agent_uuid=agent_uuid,
+                request_uuid=request_uuid,
+                idempotency_key=clean_key,
+                expected_memory_version=clean_expected,
                 new_version=clean_new,
-                expected_version=clean_expected,
-            )
-
-            # 7. Persist update request and its individual operations.
-            request_row = UpdateRequestRow(
-                request_id=request_uuid,
-                agent_id=agent_uuid,
-                idempotency_key=clean_key,
-                expected_memory_version=clean_expected,
-                resulting_memory_version=clean_new,
-                decision=AdmissionDecision.COMMIT.value,
-                status="completed",
-                created_at=now,
-                completed_at=now,
-            )
-            session.add(request_row)
-            session.flush()
-
-            operation_rows = [
-                UpdateOperationRow(
-                    update_id=update_uuid,
-                    request_id=request_uuid,
-                    operation=norm_upd.operation.value,
-                    target_memory_id=target_uuid,
-                    new_memory_id=new_uuid,
-                    rationale=norm_upd.rationale,
-                    created_at=now,
-                )
-                for norm_upd, update_uuid, target_uuid, new_uuid in normalized_pairs
-            ]
-            session.add_all(operation_rows)
-
-            # 8. Insert new append-only revisions only for created/modified memories.
-            mutated_memory_ids: set[uuid.UUID] = set()
-            for norm_upd, _, target_uuid, new_uuid in normalized_pairs:
-                if target_uuid is not None:
-                    mutated_memory_ids.add(target_uuid)
-                if new_uuid is not None and norm_upd.operation in {
-                    UpdateOperation.CREATE,
-                    UpdateOperation.SUPERSEDE,
-                }:
-                    mutated_memory_ids.add(new_uuid)
-
-            new_revision_rows: list[MemoryRevisionRow] = []
-            snapshot_memberships: list[tuple[uuid.UUID, uuid.UUID]] = []
-
-            for record in updated_snapshot.memories:
-                mem_uuid = uuid.UUID(record.memory_id)
-                if mem_uuid in mutated_memory_ids or mem_uuid not in current_rev_rows:
-                    rev_row = _build_revision_row(
-                        agent_uuid=agent_uuid,
-                        memory_uuid=mem_uuid,
-                        record=record,
-                    )
-                    new_revision_rows.append(rev_row)
-                    snapshot_memberships.append((mem_uuid, rev_row.revision_id))
-                else:
-                    existing_rev = current_rev_rows[mem_uuid]
-                    snapshot_memberships.append((mem_uuid, existing_rev.revision_id))
-
-            session.add_all(new_revision_rows)
-            session.flush()
-
-            # 9. Persist the new immutable snapshot and its revision memberships.
-            snapshot_row = MemorySnapshotRow(
-                snapshot_id=uuid.uuid4(),
-                agent_id=agent_uuid,
-                version=clean_new,
-                parent_version=clean_expected,
-                created_at=now,
-            )
-            session.add(snapshot_row)
-            session.flush()
-
-            session.add_all(
-                [
-                    SnapshotMemoryRow(
-                        snapshot_id=snapshot_row.snapshot_id,
-                        memory_id=mem_uuid,
-                        revision_id=rev_id,
-                    )
-                    for mem_uuid, rev_id in snapshot_memberships
-                ]
-            )
-
-            # 10. Compare-and-swap agent current memory version.
-            cas_result = session.execute(
-                update(AgentRow)
-                .where(
-                    AgentRow.agent_id == agent_uuid,
-                    AgentRow.current_memory_version == clean_expected,
-                )
-                .values(
-                    current_memory_version=clean_new,
-                    updated_at=now,
-                )
-            )
-            if cas_result.rowcount != 1:
-                raise StaleVersionError(
-                    f"Concurrent update rejected for agent {agent_uuid}: "
-                    f"expected {clean_expected}."
-                )
-
-            # 11. Persist audit event tracing request -> operations -> snapshot.
-            created_revision_ids = tuple(row.revision_id for row in new_revision_rows)
-            audit_row = AuditEventRow(
-                event_id=uuid.uuid4(),
-                agent_id=agent_uuid,
-                request_id=request_uuid,
-                event_type="update_request.committed",
-                details={
-                    "idempotency_key": clean_key,
-                    "expected_memory_version": clean_expected,
-                    "resulting_memory_version": clean_new,
-                    "parent_version": clean_expected,
-                    "snapshot_id": str(snapshot_row.snapshot_id),
-                    "decision": AdmissionDecision.COMMIT.value,
-                    "operations": [
-                        {
-                            "update_id": str(update_uuid),
-                            "operation": norm_upd.operation.value,
-                            "target_memory_id": (
-                                str(target_uuid) if target_uuid is not None else None
-                            ),
-                            "new_memory_id": (
-                                str(new_uuid) if new_uuid is not None else None
-                            ),
-                            "evidence_ids": list(norm_upd.evidence_ids),
-                        }
-                        for norm_upd, update_uuid, target_uuid, new_uuid in normalized_pairs
-                    ],
-                    "created_revision_ids": [
-                        str(rev_id) for rev_id in created_revision_ids
-                    ],
-                    "supplied_evidence_ids": supplied_evidence_uuids,
-                },
-                created_at=now,
-            )
-            session.add(audit_row)
-            session.flush()
-
-            return PersistedUpdateResult(
-                request_id=request_uuid,
-                agent_id=agent_uuid,
-                idempotency_key=clean_key,
-                expected_memory_version=clean_expected,
-                resulting_memory_version=clean_new,
-                snapshot_id=snapshot_row.snapshot_id,
-                decision=AdmissionDecision.COMMIT,
-                status="completed",
-                created_revision_ids=created_revision_ids,
-                audit_event_id=audit_row.event_id,
+                current_rev_rows=current_rev_rows,
+                current_snapshot=current_snapshot,
+                normalized_pairs=normalized_pairs,
+                evidence=evidence,
+                now=now,
             )

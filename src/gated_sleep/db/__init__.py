@@ -29,6 +29,7 @@ from gated_sleep.db.identifiers import (
     resolve_agent_id,
     resolve_optional_scoped_id,
     resolve_scoped_id,
+    resolve_update_id,
 )
 from gated_sleep.db.repository import (
     AgentState,
@@ -67,5 +68,6 @@ __all__ = [
     "resolve_agent_id",
     "resolve_optional_scoped_id",
     "resolve_scoped_id",
+    "resolve_update_id",
     "session_scope",
 ]

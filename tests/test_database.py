@@ -151,6 +151,9 @@ def session_factory(migrated_engine):
     return create_session_factory(migrated_engine)
 
 
+_TRUNCATE_ADVISORY_LOCK_ID = 7429103847291042
+
+
 @pytest.fixture(autouse=True)
 def _clean_tables(request):
     if "migrated_engine" not in request.fixturenames and "session_factory" not in request.fixturenames:
@@ -159,6 +162,10 @@ def _clean_tables(request):
 
     engine = request.getfixturevalue("migrated_engine")
     with engine.begin() as conn:
+        conn.execute(
+            text("SELECT pg_advisory_xact_lock(:lock_id)"),
+            {"lock_id": _TRUNCATE_ADVISORY_LOCK_ID},
+        )
         conn.execute(
             text(
                 "TRUNCATE TABLE "
