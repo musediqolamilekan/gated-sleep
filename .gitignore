@@ -19,6 +19,11 @@ env/
 .coverage
 htmlcov/
 
+# Environment / secrets
+.env
+.env.*
+!.env.example
+
 # OS / editors
 .DS_Store
 .vscode/
